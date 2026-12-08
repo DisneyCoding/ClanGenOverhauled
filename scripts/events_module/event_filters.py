@@ -4,13 +4,16 @@ from random import choice, randint
 from typing import List, Optional, Dict, Union, Literal
 
 from scripts.cat.constants import BACKSTORIES
+from scripts.cat.pelts import Pelt
 from scripts.cat.personality import Personality
 from scripts.cat_relations.enums import RelType, rel_type_tiers, RelTier
 from scripts.cat.enums import CatRank, CatAge, CatCompatibility, CatGroup, CatStanding
+from scripts.clan_package.settings import get_clan_setting
 from scripts.clan_resources.point_of_interest import (
     get_poi_names_set,
     get_poi_tags_set,
     get_poi_categories_set,
+    get_poi_from_constraints,
 )
 from scripts.cat_relations.relationship import Relationship, create_one_relationship
 from scripts.config import get_config
@@ -138,12 +141,16 @@ def event_for_tags(tags: list, cat, other_cat=None) -> bool:
     if not tags:
         return True
 
-    # some events are mode specific
+    # check game mode
     mode = game.clan.game_mode
     possible_modes = ["classic", "expanded", "cruel_season"]
     for _poss in possible_modes:
         if _poss in tags and mode != _poss:
             return False
+
+    # check disaster
+    if "disaster" in tags and not get_clan_setting("disasters"):
+        return False
 
     # check romance
     if "romance" in tags and other_cat and other_cat not in get_possible_mates(cat):
@@ -182,41 +189,101 @@ def event_for_tags(tags: list, cat, other_cat=None) -> bool:
         ):
             return False
 
-    # check for required ranks within the clan
     for _tag in tags:
-        rank_match = re.match(r"clan:(.+)", _tag)
-        if not rank_match:
-            continue
-        ranks = [x for x in rank_match.group(1).split(",")]
+        # check for required ranks within the clan
+        if "clan" in _tag:
+            rank_match = re.match(r"-?clan:(.+)", _tag)
+            if not rank_match:
+                continue
+            is_exclusionary = _check_for_exclusionary_value([_tag])
 
-        for rank in ranks:
-            if rank == "apps":
-                if not find_alive_cats_with_rank(
-                    cat,
-                    [
-                        CatRank.APPRENTICE,
-                        CatRank.MEDIATOR_APPRENTICE,
-                        CatRank.MEDICINE_APPRENTICE,
-                    ],
-                ):
-                    return False
+            ranks = []
+            minimums = []
+            for rank_spec in rank_match.group(1).split(","):
+                # Check for extra "min" subtag
+                sub_tag_check = re.match(r"([^(]+)(?:\(min:([0-9]+)\))?", rank_spec)
+                ranks.append(sub_tag_check.group(1))
+
+                if sub_tag_check.group(2):
+                    minimums.append(int(sub_tag_check.group(2)))
                 else:
-                    continue
+                    if sub_tag_check.group(1) in CatRank and sub_tag_check.group(
+                        1
+                    ) not in [
+                        CatRank.LEADER,
+                        CatRank.DEPUTY,
+                    ]:
+                        minimums.append(2)
+                        # Default Minimum is 2 for non deputy, non leader ranks.
+                    else:
+                        # Default minimun is 1 for anything else.
+                        minimums.append(1)
 
-            if rank in [
-                CatRank.LEADER,
-                CatRank.DEPUTY,
-            ] and not find_alive_cats_with_rank(cat, [rank]):
-                return False
+            for rank, mi in zip(ranks, minimums):
+                rank_matched = True
+                if rank == "apps":
+                    if (
+                        not len(
+                            find_alive_cats_with_rank(
+                                cat,
+                                [
+                                    CatRank.APPRENTICE,
+                                    CatRank.MEDIATOR_APPRENTICE,
+                                    CatRank.MEDICINE_APPRENTICE,
+                                ],
+                            )
+                        )
+                        >= mi
+                    ):
+                        rank_matched = False
 
-            if (
-                rank not in [CatRank.LEADER, CatRank.DEPUTY]
-                and not len(find_alive_cats_with_rank(cat, [rank])) >= 2
-            ):
-                return False
+                elif rank == "warrior-like":
+                    if (
+                        not len(
+                            find_alive_cats_with_rank(
+                                cat,
+                                [
+                                    CatRank.LEADER,
+                                    CatRank.DEPUTY,
+                                    CatRank.WARRIOR,
+                                ],
+                            )
+                        )
+                        >= mi
+                    ):
+                        rank_matched = False
 
+                elif not len(find_alive_cats_with_rank(cat, [rank])) >= mi:
+                    rank_matched = False
+
+                if is_exclusionary and rank_matched:
+                    return False
+                elif not is_exclusionary and not rank_matched:
+                    return False
+
+        # check for required card presence
+        if "card" in _tag:
+            card_match = re.match(r"-?card:(.+)", _tag)
+            if not card_match:
+                continue
+
+            is_exclusionary = _check_for_exclusionary_value([_tag])
+            # get just the plain card name
+            required_card = _tag.replace("card:", "")
+            if is_exclusionary:
+                required_card = required_card.replace("-", "")
+
+            # present, but shouldn't be is a failure
+            if required_card in game.clan.cruel_cards:
+                if is_exclusionary:
+                    return False
+            # not present, but should be is a failure
+            elif required_card not in game.clan.cruel_cards:
+                if not is_exclusionary:
+                    return False
+
+    # check special dates
     special_date = get_special_date()
-    # filtering for dates
     if contains_special_date_tag(tags):
         if not special_date or special_date.patrol_tag not in tags:
             return False
@@ -224,10 +291,11 @@ def event_for_tags(tags: list, cat, other_cat=None) -> bool:
     return True
 
 
-def event_for_poi(pois: dict[str, list]) -> bool:
+def event_for_poi(pois: dict[str, list], chosen_poi: Optional[str] = None) -> bool:
     """
     Checks if the Clan has a POI matching pois
     :param pois: possible points of interest
+    :param chosen_poi: If there's a prechosen POI to check these constraints against, include it here
     :return: True if there's a match, False if not
     """
     if all(not value for value in pois.values()):
@@ -237,19 +305,13 @@ def event_for_poi(pois: dict[str, list]) -> bool:
     if not get_poi_names_set():
         return False  # we know they're requesting something
 
-    has_matching_name, has_matching_tags, has_matching_categories = False, False, False
-    if "name" in pois:
-        has_matching_name = not set(pois.get("name", [])).isdisjoint(
-            get_poi_names_set()
+    return bool(
+        get_poi_from_constraints(
+            pois.get("name") if not chosen_poi else [chosen_poi],
+            pois.get("tags"),
+            pois.get("category"),
         )
-
-    if "tags" in pois:
-        has_matching_tags = not set(pois.get("tags", [])).isdisjoint(get_poi_tags_set())
-
-    if "category" in pois:
-        has_matching_categories = pois["category"] in get_poi_categories_set()
-
-    return has_matching_name or has_matching_tags or has_matching_categories
+    )
 
 
 def event_for_reputation(required_rep: list) -> bool:
@@ -430,6 +492,11 @@ def event_for_cat(
         "backstory": _check_cat_backstory,
         "gender": _check_cat_gender,
         "health": _check_cat_health,
+        "has_mentor": _check_cat_mentor,
+        "has_apprentice": _check_cat_apprentice,
+        "current_exp": _check_cat_exp,
+        "name": _check_cat_name,
+        "accessory": _check_cat_accessory,
     }
 
     for param, func in func_lookup.items():
@@ -449,10 +516,6 @@ def event_for_cat(
                 f"Input contains invalid data, check traceback!\ncat_info: {cat_info}\nevent_id: {event_id}"
             ) from e
 
-    # checking mentor
-    if cat_info.get("has_mentor") and not cat.mentor:
-        return False
-
     # checking groups
     if cat_info.get("group"):
         if not _check_cat_group(cat, cat_info["group"], involved_cat_dict):
@@ -465,11 +528,11 @@ def event_for_cat(
 
     # checking injuries
     if injuries:
-        if "mangled tail" in injuries and (
+        if "mangled_tail" in injuries and (
             "NOTAIL" in cat.pelt.scars or "HALFTAIL" in cat.pelt.scars
         ):
             return False
-        if "torn ear" in injuries and "NOEAR" in cat.pelt.scars:
+        if "torn_ear" in injuries and "NOEAR" in cat.pelt.scars:
             return False
 
     # checking relationships
@@ -496,6 +559,77 @@ def event_for_cat(
             filter_types=cat_info["relationship_status"],
             patrol_leader=p_l,
         ):
+            return False
+
+    return True
+
+
+def _check_cat_name(cat, name_check: dict) -> bool:
+    if not name_check:
+        return True
+
+    has_suffix = name_check["has_suffix"]
+    if has_suffix and not cat.name.suffix:
+        return False
+    elif not has_suffix and cat.name.suffix:
+        return False
+
+    return True
+
+
+def _check_cat_exp(cat, current_exp: list[str]) -> bool:
+    if not current_exp:
+        return True
+
+    if cat.experience_level not in current_exp:
+        return False
+
+    return True
+
+
+def _check_cat_mentor(cat, has_mentor: dict) -> bool:
+    """
+    Checks if a cat's mentor status matches with constraints
+    """
+    if not has_mentor:
+        return True
+
+    # check for None value instead of False-y!
+    if has_mentor.get("current") is not None:
+        if has_mentor["current"] and not cat.mentor:
+            return False
+        elif not has_mentor["current"] and cat.mentor:
+            return False
+
+    # check for None value instead of False-y!
+    if has_mentor.get("former") is not None:
+        if has_mentor["former"] and not cat.former_mentor:
+            return False
+        if not has_mentor["former"] and cat.former_mentor:
+            return False
+
+    return True
+
+
+def _check_cat_apprentice(cat, has_app: dict) -> bool:
+    """
+    Checks if a cat's apprentice status matches with constraints
+    """
+    if not has_app:
+        return True
+
+    # check for None value instead of False-y!
+    if has_app.get("current") is not None:
+        if has_app["current"] and not cat.apprentice:
+            return False
+        elif not has_app["current"] and cat.apprentice:
+            return False
+
+    # check for None value instead of False-y!
+    if has_app.get("former") is not None:
+        if has_app["former"] and not cat.former_apprentices:
+            return False
+        if not has_app["former"] and cat.former_apprentices:
             return False
 
     return True
@@ -922,10 +1056,10 @@ def _check_cat_health(cat, health_constraints: dict) -> bool:
     # so that a missing value and a False value will be treated differently
     if "working" in health_constraints:
         # "working" equals True and cat isn't working
-        if health_constraints["working"] and cat.not_working():
+        if health_constraints["working"] and not cat.can_work():
             return False
         # "working" equals False and cat IS working
-        elif not health_constraints["working"] and not cat.not_working():
+        elif not health_constraints["working"] and cat.can_work():
             return False
 
     if health_constraints.get("condition"):
@@ -937,9 +1071,9 @@ def _check_cat_health(cat, health_constraints: dict) -> bool:
         if is_exclusionary:
             required_conditions = [x.replace("-", "") for x in required_conditions]
 
-        current_conditions = set(cat.illnesses.keys())
-        current_conditions.update(cat.injuries.keys())
-        current_conditions.update(cat.permanent_condition.keys())
+        current_conditions = set(
+            [con.name for con in cat.temporary_conditions + cat.permanent_conditions]
+        )
 
         if current_conditions.intersection(set(required_conditions)):
             if is_exclusionary:
@@ -949,34 +1083,52 @@ def _check_cat_health(cat, health_constraints: dict) -> bool:
                 return False
 
         # need to check if the perm conditions were congenital
+        perm_conditions = cat.permanent_conditions
+        # gathering conditions to check
+        if is_exclusionary:
+            matching = perm_conditions
+        else:
+            matching = [con for con in perm_conditions if con in required_conditions]
+
         if health_constraints.get("must_be_congenital", False):
-            perm_conditions = set(cat.permanent_condition.keys())
-            # gathering conditions to check
-            if is_exclusionary:
-                matching = perm_conditions
-            else:
-                matching = perm_conditions.intersection(set(required_conditions))
             # checking if they're congenital
             if matching:
                 for cond in matching:
-                    if not cat.permanent_condition[cond].get("born_with"):
+                    if not cond.is_congenital:
                         return False
 
         # need to check if the perm conditions were NOT congenital
         elif health_constraints.get("must_be_acquired", False):
-            perm_conditions = set(cat.permanent_condition.keys())
-            # gathering conditions to check
-            if is_exclusionary:
-                matching = perm_conditions
-            else:
-                matching = perm_conditions.intersection(set(required_conditions))
             # checking if they're NOT congenital
             if matching:
                 for cond in matching:
-                    if cat.permanent_condition[cond].get("born_with"):
+                    if cond.is_congenital:
                         return False
 
     return True
+
+
+def _check_cat_accessory(cat, accessory: list) -> bool:
+    """
+    Checks if the cat has the required accessories
+    """
+    if not accessory:
+        return True
+
+    is_exclusionary = _check_for_exclusionary_value(accessory)
+
+    if is_exclusionary:
+        accessory = [x.replace("-", "") for x in accessory]
+
+    for acc in cat.pelt.accessory:
+        if "collar" in accessory and acc in Pelt.collar_accessories:
+            return not is_exclusionary
+        if "wild" in accessory and acc in Pelt.wild_accessories:
+            return not is_exclusionary
+        if "plant" in accessory and acc in Pelt.plant_accessories:
+            return not is_exclusionary
+
+    return is_exclusionary
 
 
 def cat_for_event(
@@ -987,6 +1139,7 @@ def cat_for_event(
     comparison_cat=None,
     comparison_cat_rel_status: list = None,
     injuries: list = None,
+    new_accessories: list = None,
     other_involved_clan_id: str = None,
     return_id: bool = True,
     return_list: bool = False,
@@ -1001,6 +1154,7 @@ def cat_for_event(
      cat. Keep in mind that this will search for a possible cat with the given relationship toward comparison cat.
     :param comparison_cat_rel_status: The relationship_status dict for the comparison cat
     :param injuries: List of injuries a cat may get from the event
+    :param new_accessories: List of accessories a cat may get from the event
     :param other_involved_clan_id: if another Clan is involved, include their ID
     :param return_id: If true, return cat ID instead of object
     :param return_list: if true, return a list of all valid cats instead of a single valid cat
@@ -1009,13 +1163,19 @@ def cat_for_event(
     # gather funcs to use
     func_dict = {
         "age": _get_cats_with_age,
+        "gender": _get_cats_with_gender,
         "status": _get_cats_with_status,
         "past_status": _get_cats_with_status_history,
         "stat": _get_cats_with_stat,
         "skill": _get_cats_with_skill,
         "trait": _get_cats_with_trait,
         "backstory": _get_cats_with_backstory,
+        "has_mentor": _get_cats_with_mentor,
+        "has_apprentice": _get_cats_with_apprentice,
+        "current_exp": _get_cats_with_exp,
+        "name": _get_cats_matching_name_check,
         "health": _get_cats_with_health,
+        "accessory": _get_cats_with_accessory,
     }
 
     # run funcs
@@ -1049,16 +1209,55 @@ def cat_for_event(
     # find cats that can get the injuries that will be given
     if injuries:
         for cat in allowed_cats.copy():
-            if "mangled tail" in injuries and (
+            if "mangled_tail" in injuries and (
                 "NOTAIL" in cat.pelt.scars or "HALFTAIL" in cat.pelt.scars
             ):
                 allowed_cats.remove(cat)
-            if "torn ear" in injuries and "NOEAR" in cat.pelt.scars:
+            if "torn_ear" in injuries and "NOEAR" in cat.pelt.scars:
                 allowed_cats.remove(cat)
 
         # if the list is emptied, return
         if not allowed_cats:
             return None
+
+    if new_accessories:
+        for cat in allowed_cats.copy():
+            if len(cat.pelt.accessory) >= 3:
+                allowed_cats.remove(cat)
+                continue
+
+            accessory_groups = [
+                Pelt.collar_accessories,
+                Pelt.head_accessories,
+                Pelt.tail_accessories,
+                Pelt.body_accessories,
+                Pelt.paw_accessories,
+            ]
+            possible_accs = new_accessories.copy()
+            if cat.pelt.accessory:
+                used_groups = [
+                    group
+                    for group in accessory_groups
+                    if set(cat.pelt.accessory).intersection(set(group))
+                ]
+                if any(
+                    [
+                        set(new_accessories).intersection(set(group))
+                        for group in used_groups
+                    ]
+                ):
+                    allowed_cats.remove(cat)
+                    continue
+
+            if cat.pelt.scars:
+                if "NOTAIL" in cat.pelt.scars or "HALFTAIL" in cat.pelt.scars:
+                    if any(acc in Pelt.tail_accessories for acc in possible_accs):
+                        allowed_cats.remove(cat)
+                        continue
+                if "NOPAW" in cat.pelt.scars:
+                    if any(acc in Pelt.paw_accessories for acc in possible_accs):
+                        allowed_cats.remove(cat)
+                        continue
 
     # rel status check
     if "romance" in tags and comparison_cat:
@@ -1159,6 +1358,41 @@ def _get_cats_with_health(cat_list: list, health_constraints: dict) -> list:
     return [c for c in cat_list if _check_cat_health(c, health_constraints)]
 
 
+def _get_cats_with_accessory(cat_list: list, accessory: str) -> list:
+    if not accessory:
+        return cat_list
+
+    return [c for c in cat_list if _check_cat_accessory(c, accessory)]
+
+
+def _get_cats_matching_name_check(cat_list: list, name_check: dict) -> list:
+    if not name_check:
+        return cat_list
+
+    return [c for c in cat_list if _check_cat_name(c, name_check)]
+
+
+def _get_cats_with_exp(cat_list: list, current_exp: list[str]) -> list:
+    if not current_exp:
+        return cat_list
+
+    return [c for c in cat_list if _check_cat_exp(c, current_exp)]
+
+
+def _get_cats_with_mentor(cat_list: list, has_mentor: dict) -> list:
+    if not has_mentor:
+        return cat_list
+
+    return [c for c in cat_list if _check_cat_mentor(c, has_mentor)]
+
+
+def _get_cats_with_apprentice(cat_list: list, has_apprentice: dict) -> list:
+    if not has_apprentice:
+        return cat_list
+
+    return [c for c in cat_list if _check_cat_apprentice(c, has_apprentice)]
+
+
 def _get_cats_with_age(cat_list: list, ages: list[str]) -> list:
     """
     Checks cat_list against required ages and returns qualifying cats.
@@ -1173,6 +1407,19 @@ def _get_cats_with_age(cat_list: list, ages: list[str]) -> list:
         return [kitty for kitty in cat_list if kitty.age not in ages]
     else:
         return [kitty for kitty in cat_list if kitty.age in ages]
+
+
+def _get_cats_with_gender(cat_list: list, genders: list[str]) -> list:
+    if not genders:
+        return cat_list
+
+    is_exclusionary = _check_for_exclusionary_value(genders)
+
+    if is_exclusionary:
+        ages = [x.replace("-", "") for x in genders]
+        return [kitty for kitty in cat_list if kitty.gender not in genders]
+    else:
+        return [kitty for kitty in cat_list if kitty.gender in genders]
 
 
 def _get_cats_with_status(cat_list: list, statuses: list[str]) -> list:
@@ -1290,22 +1537,22 @@ def _get_cats_from_group(
                     c
                     for c in cat_list
                     if c.status.group
-                    == already_involved_cats[cat_to_match].status.group
+                    != already_involved_cats[cat_to_match].status.group
                 ]
             else:
                 cat_list = [
                     c
                     for c in cat_list
                     if c.status.group
-                    != already_involved_cats[cat_to_match].status.group
+                    == already_involved_cats[cat_to_match].status.group
                 ]
             remaining_tags.remove(tag)
 
         elif tag == "afterlife":  # checks if group is an afterlife
             if is_exclusionary:
-                cat_list = [c for c in cat_list if c.status.group.is_afterlife()]
-            else:
                 cat_list = [c for c in cat_list if not c.status.group.is_afterlife()]
+            else:
+                cat_list = [c for c in cat_list if c.status.group.is_afterlife()]
             remaining_tags.remove(tag)
 
         elif tag == "no_group":  # checks if the cat has no group
@@ -1650,6 +1897,40 @@ def _filter_relationship_type_updated(
         elif "app/mentor" in inclusionary_values:
             return False
         filter_types.remove("app/mentor")
+
+    if "past_mentor/app" in filter_types:
+        # if the cats ARE mentor/app
+        if all(
+            [inter_cat.ID in cats_from[0].former_apprentices for inter_cat in cats_to]
+        ):
+            if "past_mentor/app" in exclusionary_values:
+                return False
+        # if SOME but not ALL cats are mentor/app
+        elif "past_mentor/app" in inclusionary_values and any(
+            [inter_cat.ID in cats_from[0].former_apprentices for inter_cat in cats_to]
+        ):
+            return False
+        # if the cats AREN'T mentor/app
+        elif "past_mentor/app" in inclusionary_values:
+            return False
+        filter_types.remove("past_mentor/app")
+
+    if "past_app/mentor" in filter_types:
+        # if the cats ARE app/mentor
+        if all(
+            [inter_cat.ID in cats_to[0].former_apprentices for inter_cat in cats_from]
+        ):
+            if "past_app/mentor" in exclusionary_values:
+                return False
+        # if some, but not all cats are app/mentor
+        elif "past_app/mentor" in inclusionary_values and any(
+            [inter_cat.ID in cats_to[0].former_apprentices for inter_cat in cats_from]
+        ):
+            return False
+        # if the cats AREN'T app/mentor
+        elif "past_app/mentor" in inclusionary_values:
+            return False
+        filter_types.remove("past_app/mentor")
 
     # return early if there's nothing left to check
     if not filter_types:

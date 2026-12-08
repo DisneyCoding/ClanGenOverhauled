@@ -33,13 +33,13 @@ Thank you for your interest in contributing to the written content within ClanGe
 
     Guidelines on adding new events triggered by leader's den actions.
 
-- __[Thoughts](thoughts.md)__
+- __[Thoughts](textpoolevents/thoughts.md)__
 
     ---
 
     Guidelines on adding new thoughts.
 
-- __[Relationship Events](relationship-events.md)__
+- __[Relationship Events](textpoolevents/relationship-events.md)__
 
     ---
 
